@@ -1,0 +1,21 @@
+Upstream author: Shubhang Kaushik (Ampere)
+Subject: net/sched: sch_cake: skip redundant cake_mq rate updates
+
+Tin zero holds the effective rate for every mode. Preserve periodic
+activity sampling and update the shaper only if its rate changes.
+
+Upstream: eb7b07439cd6 (netdev/net-next)
+Link: https://git.kernel.org/netdev/net-next/c/eb7b07439cd6
+
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -2035,7 +2035,8 @@
+ 		if (num_active_qs > 1)
+ 			new_rate = div64_u64(q->config->rate_bps, num_active_qs);
+ 
+-		cake_configure_rates(sch, new_rate, true);
++		if (new_rate != q->tins[0].tin_rate_bps)
++			cake_configure_rates(sch, new_rate, true);
+ 		q->last_checked_active = now;
+ 		q->active_queues = num_active_qs;
+ 	}

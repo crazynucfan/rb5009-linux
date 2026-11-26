@@ -1,0 +1,16 @@
+--- a/drivers/net/dsa/mv88e6xxx/chip.c
++++ b/drivers/net/dsa/mv88e6xxx/chip.c
+@@ -813,6 +813,13 @@
+ 	config->mac_capabilities = MAC_SYM_PAUSE | MAC_10 | MAC_100 |
+ 				   MAC_1000FD;
+ 
++	/* Bench only: admit pause-based rate matching on the RB5009 cage
++	 * to check copper link negotiation. Hardware pause handling is
++	 * outside the scope of this capability probe.
++	 */
++	if (port == 10 && of_machine_is_compatible("mikrotik,rb5009"))
++		config->mac_capabilities |= MAC_ASYM_PAUSE;
++
+ 	/* The C_Mode field can be programmed for ports 0, 9 and 10 */
+ 	if (port == 0 || port == 9 || port == 10) {
+ 		__set_bit(PHY_INTERFACE_MODE_SGMII, supported);

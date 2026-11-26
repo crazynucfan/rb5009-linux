@@ -1,0 +1,28 @@
+Upstream author: Jonas Köppeler
+Subject: net/sched: sch_cake: skip clearing unused tins during rate adjustment
+
+When CAKE-MQ recalculates rates in the dequeue path, leave the unused
+tins alone. Clearing them changes the active dequeue indices and adds
+work to the hot path.
+
+Upstream: a3729e0df005a936ceb3c2b0d167f01a2b03f970
+Fixes: 15c2715a5264 ("net/sched: sch_cake: fixup cake_mq rate adjustment for diffserv config")
+Link: https://git.kernel.org/netdev/net/c/a3729e0df005
+
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -2609,9 +2609,11 @@ static void cake_configure_rates(struct Qdisc *sch, u64 rate, bool rate_adjust)
+ 		break;
+ 	}
+ 
+-	for (c = qd->tin_cnt; c < CAKE_MAX_TINS; c++) {
+-		cake_clear_tin(sch, c);
+-		qd->tins[c].cparams.mtu_time = qd->tins[ft].cparams.mtu_time;
++	if (!rate_adjust) {
++		for (c = qd->tin_cnt; c < CAKE_MAX_TINS; c++) {
++			cake_clear_tin(sch, c);
++			qd->tins[c].cparams.mtu_time = qd->tins[ft].cparams.mtu_time;
++		}
+ 	}
+ 
+ 	qd->rate_ns   = qd->tins[ft].tin_rate_ns;

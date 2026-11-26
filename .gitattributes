@@ -1,0 +1,2 @@
+# Unified diff context lines carry a leading space, including blank lines.
+network/patches/*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

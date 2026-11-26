@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+params=${DEB_MAINT_PARAMS-}
+case "${params%% *}" in
+    configure|'') exec /usr/local/sbin/rb5009-kernel-trial stage "$1" ;;
+esac

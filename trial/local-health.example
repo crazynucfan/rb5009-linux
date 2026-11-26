@@ -1,0 +1,53 @@
+#!/usr/bin/python3
+"""Adapt these settings to the local router before installing this hook."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+BRIDGE = "br-lan"
+LAN_PORT = "sfp"
+WAN_PORT = "p1"
+MANAGEMENT_IPV4 = ""  # Required. Set to the router's own address on BRIDGE.
+FORWARD_TABLE = "filter"  # inet family
+FORWARD_CHAIN = "forward"
+TC = "tc"  # Set to the path to your CAKE-MQ-aware tc if installed separately.
+QDISCS = {WAN_PORT: "cake", "ifb-wan": "cake_mq"}
+SERVICES = ("systemd-networkd", "nftables", "dnsmasq")  # Add FRR if required.
+
+
+def read_json(*args):
+    return json.loads(subprocess.check_output(args, text=True, timeout=2))
+
+
+def healthy():
+    if not MANAGEMENT_IPV4 or Path("/proc/sys/net/ipv4/ip_forward").read_text().strip() != "1":
+        return False
+    links = {link["ifname"]: link for link in read_json("ip", "-j", "link", "show")}
+    if not all("UP" in links[name]["flags"] for name in (BRIDGE, LAN_PORT, WAN_PORT)):
+        return False
+    if links[LAN_PORT].get("master") != BRIDGE or links[WAN_PORT].get("master"):
+        return False
+    if not Path("/sys/class/net", BRIDGE, "bridge").is_dir():
+        return False
+    addresses = read_json("ip", "-j", "-4", "address", "show", "dev", BRIDGE)
+    if not any(a.get("local") == MANAGEMENT_IPV4 for link in addresses for a in link["addr_info"]):
+        return False
+    rules = read_json("nft", "-j", "list", "chain", "inet", FORWARD_TABLE, FORWARD_CHAIN)
+    if not any(item.get("chain", {}).get("hook") == "forward"
+               and item["chain"].get("policy") == "drop" for item in rules["nftables"]):
+        return False
+    for device, kind in QDISCS.items():
+        queues = read_json(TC, "-j", "qdisc", "show", "dev", device)
+        if not any(q.get("root") and q.get("kind") == kind for q in queues):
+            return False
+    # systemctl is-active with multiple names succeeds if *any* unit is active.
+    states = subprocess.check_output(["systemctl", "is-active", *SERVICES], text=True, timeout=2)
+    return states.splitlines() == ["active"] * len(SERVICES)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(0 if healthy() else 1)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

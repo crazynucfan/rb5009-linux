@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+params=${DEB_MAINT_PARAMS-}
+case "${params%% *}" in
+    remove|purge|disappear|'') exec /usr/local/sbin/rb5009-kernel-trial remove "$1" ;;
+esac

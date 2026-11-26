@@ -1,0 +1,12 @@
+[Unit]
+Description=Bless the running router kernel after local health checks
+ConditionKernelCommandLine=rb5009.trial_id
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rb5009-kernel-trial bless
+TimeoutStartSec=7min
+
+[Install]
+WantedBy=multi-user.target

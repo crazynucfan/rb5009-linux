@@ -1,0 +1,68 @@
+Subject: [RB5009 bench] net: mvpp2: parse the switch's four-byte DSA tag
+
+Select DSA parsing when the conduit uses the DSA tag protocol so the
+classifier can extract the IP and transport headers for RSS. The
+RB5009 uses the four-byte format. Keep the existing parser settings
+for other protocols, including EtherType DSA.
+
+Based-on: Aryan Srivastava's netdev proposal
+Link: https://lists.openwall.net/netdev/2025/01/21/32
+
+--- a/drivers/net/ethernet/marvell/mvpp2/mvpp2.h
++++ b/drivers/net/ethernet/marvell/mvpp2/mvpp2.h
+@@ -59,6 +59,7 @@
+ 
+ /* Top Registers */
+ #define MVPP2_MH_REG(port)			(0x5040 + 4 * (port))
++#define MVPP2_DSA_NON_EXTENDED			BIT(4)
+ #define MVPP2_DSA_EXTENDED			BIT(5)
+ #define MVPP2_VER_ID_REG			0x50b0
+ #define MVPP2_VER_PP22				0x10
+--- a/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c
++++ b/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c
+@@ -37,6 +37,7 @@
+ #include <net/ipv6.h>
+ #include <net/page_pool/helpers.h>
+ #include <net/tso.h>
++#include <net/dsa.h>
+ #include <linux/bpf_trace.h>
+ 
+ #include "mvpp2.h"
+@@ -4801,6 +4802,17 @@
+ 		!(port->flags & MVPP2_F_LOOPBACK);
+ }
+ 
++static int mvpp2_parser_tag(struct net_device *dev)
++{
++#if IS_ENABLED(CONFIG_NET_DSA)
++	if (netdev_uses_dsa(dev) &&
++	    dev->dsa_ptr->tag_ops->proto == DSA_TAG_PROTO_DSA)
++		return MVPP2_TAG_TYPE_DSA;
++#endif
++
++	return MVPP2_TAG_TYPE_MH;
++}
++
+ static int mvpp2_open(struct net_device *dev)
+ {
+ 	struct mvpp2_port *port = netdev_priv(dev);
+@@ -4820,7 +4832,8 @@
+ 		netdev_err(dev, "mvpp2_prs_mac_da_accept own addr failed\n");
+ 		return err;
+ 	}
+-	err = mvpp2_prs_tag_mode_set(port->priv, port->id, MVPP2_TAG_TYPE_MH);
++	err = mvpp2_prs_tag_mode_set(port->priv, port->id,
++				     mvpp2_parser_tag(dev));
+ 	if (err) {
+ 		netdev_err(dev, "mvpp2_prs_tag_mode_set failed\n");
+ 		return err;
+--- a/drivers/net/ethernet/marvell/mvpp2/mvpp2_prs.c
++++ b/drivers/net/ethernet/marvell/mvpp2/mvpp2_prs.c
+@@ -2459,6 +2459,7 @@
+ 				      MVPP2_PRS_TAGGED, MVPP2_PRS_EDSA);
+ 		mvpp2_prs_dsa_tag_set(priv, port, false,
+ 				      MVPP2_PRS_UNTAGGED, MVPP2_PRS_EDSA);
++		mvpp2_write(priv, MVPP2_MH_REG(port), MVPP2_DSA_NON_EXTENDED);
+ 		spin_unlock_bh(&priv->prs_spinlock);
+ 		break;
+ 

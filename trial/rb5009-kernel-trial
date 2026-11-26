@@ -1,0 +1,264 @@
+#!/usr/bin/python3
+"""SSD kernel trial selection and blessing for the RB5009 bootstrap."""
+import argparse
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+import uuid
+
+STATE = Path("/var/lib/rb5009/kernel-trial")
+BOOT = Path("/boot")
+LIB = Path("/usr/lib")
+CMDLINE = Path("/proc/cmdline")
+ROOT = Path("/")
+KEXEC_LOADED = Path("/sys/kernel/kexec_loaded")
+LOADER = "rb5009.loader"
+TOKEN = "rb5009.trial_id="
+SLOT = "rb5009.slot_handoff="
+RELEASE = re.compile(r"6\.12\.[0-9]+-rb5009-[1-9][0-9]*")
+TRIES = 2
+
+
+@dataclass
+class Selection:
+    good: str = ""
+    trial: str = ""
+    tries: int = 0
+    launched: str = ""
+    token: str = ""
+    strikes: int = 0
+
+    def validate(self):
+        for release in (self.good, self.trial, self.launched):
+            if release != "" and not RELEASE.fullmatch(release):
+                raise ValueError("invalid release in SSD boot state")
+        if (not 0 <= self.tries <= TRIES or not 0 <= self.strikes <= TRIES
+                or bool(self.launched) != bool(self.token)
+                or (self.token and not re.fullmatch("[a-f0-9]{32}", self.token))):
+            raise ValueError("invalid SSD boot state")
+
+    def save(self):
+        self.validate()
+        with tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False) as tmp:
+            try:
+                json.dump(asdict(self), tmp)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                os.replace(tmp.name, STATE / "state.json")
+                directory = os.open(STATE, os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+
+
+@contextmanager
+def locked():
+    STATE.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            data = (STATE / "state.json").read_text()
+        except FileNotFoundError:
+            state = Selection()
+        else:
+            record = json.loads(data)
+            if not isinstance(record, dict) or record.keys() != Selection.__dataclass_fields__.keys():
+                raise ValueError("incomplete SSD boot state")
+            state = Selection(**record)
+            state.validate()
+        yield state
+
+
+def artifacts(release):
+    return (BOOT / f"vmlinuz-{release}", BOOT / f"initrd.img-{release}",
+            LIB / f"linux-image-{release}/marvell/armada-7040-rb5009.dtb")
+
+
+def complete(release):
+    return all(p.is_file() and p.stat().st_size > 0 for p in artifacts(release))
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True, timeout=5).strip()
+
+
+def ssd_layout():
+    state_mount = next(p for p in (STATE, *STATE.parents) if p.exists())
+    fields = output("findmnt", "-n", "-o", "FSTYPE,LABEL,OPTIONS", "-T", "/").split()
+    return (len(fields) == 3 and fields[:2] == ["ext4", "rb5009-root"]
+            and "rw" in fields[2].split(",")
+            and all(p.stat().st_dev == ROOT.stat().st_dev for p in (BOOT, state_mount)))
+
+
+def package(action, release):
+    if not RELEASE.fullmatch(release):
+        if action == "stage" and "-rb5009" in release:
+            raise SystemExit(f"cannot stage {release!r}: expected 6.12.<patch>-rb5009-<positive build number>")
+        return
+    if not ssd_layout():
+        raise ValueError("expected /boot and boot state on the writable SSD root")
+    with locked() as state:
+        if action == "stage":
+            if not complete(release):
+                raise ValueError(f"incomplete kernel, initramfs or DTB for {release}")
+            if release in (state.good, state.trial):
+                return
+            state.trial, state.tries = release, TRIES
+        else:
+            if release not in (state.trial, state.good, state.launched):
+                return
+            if release == state.trial:
+                state.trial, state.tries = "", 0
+            if release == state.good:
+                state.good, state.strikes = "", 0
+            if release == state.launched:
+                state.launched, state.token = "", ""
+        state.save()
+
+
+def reset():
+    if LOADER not in CMDLINE.read_text().split() or not ssd_layout():
+        raise ValueError("reset is only available on the SSD-backed bootstrap")
+    with locked() as state:
+        state.strikes = 0
+        state.launched, state.token = "", ""
+        state.save()
+
+
+def load(release, cmdline, token):
+    image, initrd, dtb = artifacts(release)
+    args = [arg for arg in cmdline if arg != LOADER and not arg.startswith((TOKEN, SLOT))]
+    enrollment = ROOT / "etc/rb5009/trial-slot.json"
+    if enrollment.exists():
+        config = json.loads(enrollment.read_text())
+        if (os.uname().release != config["bootstrap_release"] or
+                "root=PARTUUID=" + config["root_partuuid"] not in args):
+            raise ValueError("kernel handoff does not match the enrolled bootstrap")
+        args.append(SLOT + token)
+    args.append(TOKEN + token)
+    subprocess.run(["kexec", "-c", "-l", str(image), f"--initrd={initrd}",
+                    f"--dtb={dtb}", "--append=" + " ".join(args)], check=True)
+
+
+def boot():
+    cmdline = CMDLINE.read_text().split()
+    if LOADER not in cmdline or not ssd_layout():
+        return
+    with locked() as state:
+        if KEXEC_LOADED.read_text().strip() != "0":
+            raise ValueError("another kexec image is already loaded")
+        if state.launched:
+            if state.launched == state.good:
+                state.strikes = min(TRIES, state.strikes + 1)
+            state.launched, state.token = "", ""
+            state.save()
+        for release in (state.trial, state.good):
+            if not release:
+                continue
+            trial = release == state.trial
+            if not trial and state.strikes >= TRIES:
+                break
+            token = uuid.uuid4().hex
+            ready = complete(release) and (not trial or state.tries > 0)
+            if ready:
+                try:
+                    load(release, cmdline, token)
+                except subprocess.CalledProcessError as exc:
+                    print(f"cannot load {release}: {exc}", flush=True)
+                    ready = False
+            if not ready:
+                if trial:
+                    state.trial, state.tries = "", 0
+                else:
+                    state.strikes = TRIES
+                state.save()
+                continue
+            try:
+                if trial:
+                    state.tries -= 1
+                state.launched, state.token = release, token
+                state.save()  # Charge this attempt before requesting shutdown.
+                if trial and (ROOT / "etc/rb5009/trial-slot.json").exists():
+                    subprocess.run(["/usr/local/libexec/rb5009/trial-slot", "trial-handoff", token],
+                                   check=True)
+                print(f"handing over to {release}", flush=True)
+                subprocess.run(["systemctl", "--no-block", "kexec"], check=True)
+            except Exception:
+                subprocess.run(["kexec", "-c", "-u"], check=True)
+                if trial:
+                    state.tries += 1
+                state.launched, state.token = "", ""
+                state.save()
+                raise
+            return
+        print("staying on the bootstrap kernel", flush=True)
+
+
+def local_health():
+    """Require an installation-specific health check before accepting a kernel."""
+    try:
+        return ssd_layout() and subprocess.run(
+            ["/usr/local/libexec/rb5009/local-health"], check=False, timeout=5
+        ).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def bless(deadline=300, interval=5):
+    cmdline = CMDLINE.read_text().split()
+    tokens = [word[len(TOKEN):] for word in cmdline if word.startswith(TOKEN)]
+    if LOADER in cmdline or len(tokens) != 1 or not re.fullmatch("[a-f0-9]{32}", tokens[0]):
+        return
+    running = os.uname().release
+    end = time.monotonic() + deadline
+    while True:
+        with locked() as state:
+            if state.launched != running or state.token != tokens[0]:
+                return
+            if local_health():
+                if running == state.trial:
+                    state.trial, state.tries = "", 0
+                state.good, state.strikes = running, 0
+                state.launched, state.token = "", ""
+                state.save()
+                print(f"blessed {running}", flush=True)
+                if SLOT + tokens[0] in cmdline and (ROOT / "etc/rb5009/trial-slot.json").exists():
+                    subprocess.run(["/usr/local/libexec/rb5009/trial-slot", "blessed-handoff", tokens[0]],
+                                   check=True)
+                return
+            if time.monotonic() >= end:
+                print(f"{running} failed local checks; requesting reboot", flush=True)
+                subprocess.run(["systemctl", "--no-block", "reboot"], check=True)
+                return
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name in ("stage", "remove"):
+        commands.add_parser(name).add_argument("release")
+    for name in ("boot", "bless", "status", "reset"):
+        commands.add_parser(name)
+    args = parser.parse_args()
+    if args.action == "boot":
+        boot()
+    elif args.action == "bless":
+        bless()
+    elif args.action == "reset":
+        reset()
+    elif args.action == "status":
+        with locked() as state:
+            print(json.dumps(asdict(state), indent=2))
+    else:
+        package(args.action, args.release)

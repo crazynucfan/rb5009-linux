@@ -1,0 +1,56 @@
+#!/bin/sh
+export PATH=/bin
+. /maintenance.conf
+run() (
+    set -eu
+    test "$(awk '/^mtd[0-9]+:/{n++} END{print n+0}' /proc/mtd)" = 1
+    m=/sys/class/mtd/mtd0
+    test "$(cat "$m/name")" = rb5009-part1-boot
+    test "$(cat "$m/offset")" = 536870912
+    test "$(cat "$m/size")" = 8388608
+    test "$(cat "$m/bad_blocks")" = 0
+    yafut -d /dev/mtd0 -T -l
+    yafut -d /dev/mtd0 -T -r -i kernel -o /tmp/original
+    echo "$stock_hash  /tmp/original" | sha256sum -c -
+    test "$(cat "$m/ecc_failures")" = 0
+    if [ "$mode" = read ]; then
+        if [ -e /boot/part1-stock.elf ]; then
+            cmp /tmp/original /boot/part1-stock.elf
+        else
+            cat /tmp/original > /boot/part1-stock.elf
+        fi
+        echo "$stock_hash  /boot/part1-stock.elf" | sha256sum -c -
+    else
+        sh /bin/replace-kernel /boot/part1-stock.elf /selector "$candidate_hash"
+    fi
+)
+if [ "${1:-}" = operate ]; then
+    run
+    exit $?
+fi
+main() {
+    mount -t devtmpfs devtmpfs /dev && mount -t sysfs sysfs /sys &&
+        mount -t proc proc /proc && mount -t tmpfs tmpfs /tmp || return 1
+    count=0
+    while [ "$count" -lt 20 ]; do
+        for disk in /sys/block/sd*; do
+            case "$(readlink -f "$disk")" in */usb[0-9]*/*) ;; *) continue ;; esac
+            dev=/dev/${disk##*/}
+            case "$(blkid "${dev}1")" in *"UUID=\"$fat_uuid\""*) ;; *) continue ;; esac
+            case "$(blkid "${dev}2")" in *"UUID=\"$root_uuid\""*) ;; *) continue ;; esac
+            mount -t vfat "${dev}1" /boot || return 1
+            if /bin/sh /init operate > /boot/part1-"$mode".log 2>&1; then
+                echo verified >> /boot/part1-"$mode".log
+            else
+                echo failed >> /boot/part1-"$mode".log
+            fi
+            umount /boot
+            return
+        done
+        sleep 1
+        count=$((count+1))
+    done
+}
+main
+reboot -f
+while :; do sleep 60; done
