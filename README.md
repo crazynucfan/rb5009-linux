@@ -120,6 +120,27 @@ mkimage -f bootstrap.its bootstrap.itb
 
 Place `bootstrap.itb` at the top of the FAT volume. Use your own DTB. Check for board-specific MAC overrides, boot arguments, serial numbers and source-tree paths before sharing artifacts. Linux's file-based kexec uses the running device tree, so the stage must carry the DTB intended for the SSD kernel. [OpenWrt FIT generator](https://github.com/openwrt/openwrt/blob/v25.12.6/scripts/mkits.sh)
 
+## Hardware clock
+
+On the reference board, the CP110 RTC (`rtc0`, driver `armada38x-rtc`, compatible `marvell,armada-8k-rtc`) ran at about 0.35 times real speed. It ticked once every 2.5 to 3 seconds, steadily, with no stalls. The registers were read through a read-only `/dev/mem` mapping, and the driver's setup looked correct:
+
+* The clock correction register held its nominal value (offset 0).
+* The low byte of the test register was clear.
+* The bridge timing matched what the driver programs.
+
+The driver has no setting for the oscillator source or frequency, and the board DT doesn't override the node. The fault therefore appears to be in the board's RTC oscillator rather than in software. This hasn't been checked on other boards. To measure yours, compare `/sys/class/rtc/rtc0/since_epoch` with `date +%s` over a minute. [Armada RTC driver](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/drivers/rtc/rtc-armada38x.c?h=v6.12.121)
+
+With the arm64 defaults, `RTC_HCTOSYS` sets the system clock from this RTC at boot, and `RTC_SYSTOHC` writes NTP time back to it every 11 minutes. Between those writes the RTC falls several minutes behind, so every boot starts behind until NTP corrects it. At least one boot started with a date in 2038. That left future modification times on files and out-of-order journal entries. With entries out of order, `journalctl --since` and `--until` can miss lines that are there. To examine a boot window, search the full output instead, for example with `journalctl -b -o short-iso | grep`.
+
+To stop the RTC from setting the clock, add `# CONFIG_RTC_HCTOSYS is not set` to `ssd.config` or your own fragment before configuring the SSD tree. Then confirm the resolved `.config` no longer contains `CONFIG_RTC_HCTOSYS=y`. The boot sequence then becomes:
+
+1. The kernel starts at the epoch.
+2. systemd raises the clock to its own build time.
+3. systemd-timesyncd advances it to the last saved synchronisation, which is always in the past.
+4. NTP steps it forward.
+
+On the reference board, a packaged trial kernel built this way booted and passed its blessing check normally. Its first NTP synchronisation came about 14 seconds after boot. Check that anything running before the network comes up, such as a boot-time root fsck, accepts a clock that starts behind. [systemd-timesyncd](https://www.freedesktop.org/software/systemd/man/latest/systemd-timesyncd.service.html)
+
 ## Build a numbered kernel package for trials
 
 First finish the fixed bootstrap FIT above. Keep that exact FIT on FAT. The unnumbered bootstrap has its own role and stays outside the package upgrade cycle. From the configured SSD tree, use the [package builder](build-package.sh). It registers the board DTB with `dtbs_install`, adds the initramfs-tools dependency and calls `make bindeb-pkg`. The following example uses the native arm64 Debian build toolchain (`build-essential bc bison flex cpio kmod git rsync libelf-dev libssl-dev debhelper dpkg-dev`).
